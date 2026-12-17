@@ -2949,6 +2949,13 @@ class Scheduler(
         )
 
     def init_checkpoint_manager(self) -> None:
+        device_snapshot = None
+        if current_platform.is_npu():
+            from sglang.srt.hardware_backend.npu.checkpoint import (
+                get_npu_process_checkpoint_backend,
+            )
+
+            device_snapshot = get_npu_process_checkpoint_backend()
         self.checkpoint_manager = SchedulerCheckpointManager(
             enable_memory_saver=get_exec().features.enable_memory_saver,
             offload_tags=self.weight_updater.offload_tags,
@@ -2959,6 +2966,7 @@ class Scheduler(
             all_gather_object=control_request_all_gather_object,
             send_output=self.send_control_output,
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
+            device_snapshot=device_snapshot,
         )
 
     def maybe_init_kv_release_gate(self) -> None:

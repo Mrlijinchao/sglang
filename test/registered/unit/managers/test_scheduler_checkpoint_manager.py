@@ -325,5 +325,97 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertIn("another scheduler rank", replies[0].message)
 
 
+class _FakeDeviceSnapshot:
+    def __init__(self, calls, *, prepare_error=None, restore_error=None):
+        self.calls = calls
+        self._prepare_error = prepare_error
+        self._restore_error = restore_error
+
+    def prepare(self):
+        self.calls.append("device_prepare")
+        if self._prepare_error is not None:
+            raise self._prepare_error
+
+    def restore(self):
+        self.calls.append("device_restore")
+        if self._restore_error is not None:
+            raise self._restore_error
+
+    def abort(self):
+        self.calls.append("device_abort")
+
+
+class TestCheckpointDeviceSnapshot(unittest.TestCase):
+    def test_device_prepare_follows_kv_release_and_restore_precedes_kv_resume(self):
+        calls = []
+        device = _FakeDeviceSnapshot(calls)
+        manager = _manager(
+            calls=calls,
+            all_gather_object=lambda obj: [obj],
+            device_snapshot=device,
+        )
+
+        out = manager.handle(CheckpointReqInput(req_type=CheckpointReqType.PREPARE))
+        self.assertEqual(out.state, CheckpointState.PREPARED)
+        self.assertEqual(calls, ["release", "device_prepare"])
+
+        out = manager.handle(CheckpointReqInput(req_type=CheckpointReqType.RESTORE))
+        self.assertEqual(out.state, CheckpointState.RUNNING)
+        self.assertEqual(
+            calls, ["release", "device_prepare", "device_restore", "resume_kv"]
+        )
+
+    def test_failed_device_prepare_unlocks_before_reporting_failure(self):
+        calls = []
+        device = _FakeDeviceSnapshot(
+            calls, prepare_error=RuntimeError("device backup failed")
+        )
+        manager = _manager(
+            calls=calls,
+            all_gather_object=lambda obj: [obj],
+            device_snapshot=device,
+        )
+
+        out = manager.handle(CheckpointReqInput(req_type=CheckpointReqType.PREPARE))
+
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("device backup failed", out.message)
+        self.assertEqual(calls, ["release", "device_prepare", "device_abort"])
+
+    def test_a_peer_device_prepare_failure_aborts_the_local_device(self):
+        calls = []
+        device = _FakeDeviceSnapshot(calls)
+        responses = iter([[True, True], [None, "peer device prepare failed"]])
+        manager = _manager(
+            calls=calls,
+            all_gather_object=lambda obj: next(responses),
+            device_snapshot=device,
+        )
+
+        out = manager.handle(CheckpointReqInput(req_type=CheckpointReqType.PREPARE))
+
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("peer device prepare failed", out.message)
+        self.assertEqual(calls, ["release", "device_prepare", "device_abort"])
+
+    def test_a_peer_device_restore_failure_skips_kv_resume(self):
+        calls = []
+        device = _FakeDeviceSnapshot(calls)
+        manager = _manager(
+            calls=calls,
+            all_gather_object=lambda obj: [obj],
+            device_snapshot=device,
+        )
+        manager.handle(CheckpointReqInput(req_type=CheckpointReqType.PREPARE))
+        calls.clear()
+        manager._all_gather_object = lambda obj: [None, "peer restore failed"]
+
+        out = manager.handle(CheckpointReqInput(req_type=CheckpointReqType.RESTORE))
+
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("peer restore failed", out.message)
+        self.assertEqual(calls, ["device_restore"])
+
+
 if __name__ == "__main__":
     unittest.main()
