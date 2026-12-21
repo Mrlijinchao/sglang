@@ -48,7 +48,6 @@ class SchedulerCheckpointManager:
         all_gather_object: Callable[[Any], List[Any]],
         send_output: Callable[[CheckpointReqOutput, CheckpointReqInput], None],
         pp_rank: Optional[int] = None,
-        device_snapshot: Optional[Any] = None,
     ) -> None:
         self._enable_memory_saver = enable_memory_saver
         # Live view of the memory regions released through the admin API.
@@ -64,10 +63,6 @@ class SchedulerCheckpointManager:
         self._pp_rank = pp_rank
         # Orchestrators redeliver restore, so several can wait for one step.
         self._pp_restore_reqs: List[CheckpointReqInput] = []
-        # Platform-owned device state transitions (Ascend NPU). Its prepare
-        # runs once the KV cache is released and its restore before the KV
-        # cache comes back, so the device is quiescent for the capture.
-        self._device_snapshot = device_snapshot
         self.state = CheckpointState.RUNNING
         self._error = ""
 
@@ -147,10 +142,6 @@ class SchedulerCheckpointManager:
             error = self._resume()
         if not all_stages(error is None) and error is None:
             error = "Failed on another scheduler rank"
-            if step == CheckpointReqType.PREPARE:
-                # This stage backed up its device state while another stage
-                # failed; release the local device lock before reporting it.
-                self._abort_device_snapshot()
         if self._pp_rank != 0:
             return
         self._finish(step, error)
@@ -172,13 +163,10 @@ class SchedulerCheckpointManager:
         except Exception as e:
             logger.exception("Failed to release the KV cache")
             return str(e)
-        return self._prepare_device_snapshot()
+        return None
 
     def _resume(self) -> Optional[str]:
         logger.info("Restoring from a process checkpoint")
-        error = self._restore_device_snapshot()
-        if error is not None:
-            return error
         try:
             self._resume_memory_occupation(
                 ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
@@ -187,56 +175,6 @@ class SchedulerCheckpointManager:
             logger.exception("Failed to resume the KV cache")
             return str(e)
         return None
-
-    def _prepare_device_snapshot(self) -> Optional[str]:
-        if self._device_snapshot is None:
-            return None
-        error: Optional[str] = None
-        try:
-            self._device_snapshot.prepare()
-        except Exception as e:
-            error = str(e)
-            logger.exception("Failed to prepare the device snapshot")
-        try:
-            outcomes = self._all_gather_object(error)
-        except Exception as e:
-            self._abort_device_snapshot()
-            logger.exception("Failed to synchronize the device snapshot prepare")
-            return error or str(e)
-        errors = [outcome for outcome in outcomes if outcome]
-        if errors:
-            # A peer failed. The local prepare may have succeeded, so release
-            # the device lock on every rank before reporting the failure.
-            self._abort_device_snapshot()
-            return "; ".join(dict.fromkeys(errors))
-        return None
-
-    def _restore_device_snapshot(self) -> Optional[str]:
-        if self._device_snapshot is None:
-            return None
-        error: Optional[str] = None
-        try:
-            self._device_snapshot.restore()
-        except Exception as e:
-            error = str(e)
-            logger.exception("Failed to restore the device snapshot")
-        try:
-            outcomes = self._all_gather_object(error)
-        except Exception as e:
-            logger.exception("Failed to synchronize the device snapshot restore")
-            return error or str(e)
-        errors = [outcome for outcome in outcomes if outcome]
-        if errors:
-            return "; ".join(dict.fromkeys(errors))
-        return None
-
-    def _abort_device_snapshot(self) -> None:
-        if self._device_snapshot is None:
-            return
-        try:
-            self._device_snapshot.abort()
-        except Exception:
-            logger.exception("Failed to abort the device snapshot")
 
     def _finish(self, step: CheckpointReqType, error: Optional[str]) -> None:
         if error is not None:
